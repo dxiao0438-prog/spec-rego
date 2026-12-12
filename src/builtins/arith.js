@@ -1,8 +1,9 @@
 // L038-arith: Arithmetic: `+ - * / %` and unary minus, exact over arbitrary-precision numbers, set difference, the
 // text of a result. Its row is in DESIGN.md "Leaves".
 //
-// OPA's topdown/arithmetic.go over math/big: plus, minus and mul on two integer texts are exact big.Int
-// arithmetic; division, and arithmetic on numbers that are not integers, is binary floating point with a 64-bit
+// OPA's topdown/arithmetic.go over math/big: plus, minus and mul on two integer-valued numbers (1e30 and
+// 10.00 are integers, whatever their text) are exact big.Int arithmetic; division, and arithmetic on numbers
+// that are not integers, is binary floating point with a 64-bit
 // mantissa (big.Float at prec 64, ToNearestEven), and a computed float prints as an integer when it is one, else
 // as the shortest decimal that rounds back to it, in 'g' form (exponent below 1e-4 or from 1e6). rem is big.Int
 // remainder (sign of the dividend) and refuses a non-integer operand. minus on two sets is set difference.
@@ -12,7 +13,7 @@
 // names from SIMPLE_BUILTINS, as L015-compare does for its six.
 
 import { builtinError, operandOf, operandTypeError } from '../core/operands.js';
-import { decimalOf, num } from '../core/number.js';
+import { decimalOf, num, toBigInt } from '../core/number.js';
 import { defineBuiltin } from '../core/registry.js';
 import { isNumber, isSet, setOf } from '../core/value.js';
 import { SIMPLE_BUILTINS } from '../eval/eval/builtins.js';
@@ -21,7 +22,8 @@ const NAMES = ['plus', 'minus', 'mul', 'div', 'rem'];
 for (const name of NAMES) SIMPLE_BUILTINS.delete(name);
 
 const INT_TEXT = /^-?[0-9]+$/;
-const intOf = (n) => (INT_TEXT.test(n.text) ? BigInt(n.text) : null);
+// The exact integer value of n, or null when n is not an integer: 1e30 + 1 is 1000000000000000000000000000001.
+const intOf = (n) => (INT_TEXT.test(n.text) ? BigInt(n.text) : toBigInt(n));
 
 // A prec-64 binary float: sign (-1, 0, 1) x m x 2^e, m a 64-bit bigint with its top bit set, or zero.
 const PREC = 64n;
@@ -165,7 +167,7 @@ function floatText(f) {
 
 const floatNumber = (f) => num(floatText(f));
 
-// plus/minus/mul over numbers: exact on two integer texts, else prec-64 float.
+// plus/minus/mul over numbers: exact on two integer values, else prec-64 float.
 function arith(name, a, b) {
   const x = intOf(a);
   const y = intOf(b);
