@@ -1,23 +1,25 @@
 // L064-json-patch: json.patch (RFC 6902 over Rego values, sets included), json.pointer_escape. Its row is in
 // DESIGN.md "Leaves".
 //
-// OPA's json.patch (v1/topdown/jsonpatch.go) applies each operation in order and atomically: any failure is a
-// builtin error, so the call is undefined unless strict. A path is a JSON Pointer string ("" the whole document,
-// "/a/b" or "a/b" the keys a then b, "~1" a slash and "~0" a tilde inside a segment) or an array of keys of any
-// value. Over an object a segment is a key; over an array it is an index ("-" appends on add, an index past the
-// end fails); over a set it is an element itself, so adding to a set needs the value to be the segment it is added
-// at, and a path may descend into a set element and rebuild the set around its replacement. add creates or
-// replaces an object key and inserts into an array; remove and replace need the target to exist; move is remove
-// then add and may not move a value into its own child; copy is get then add; test needs the value at the path to
-// equal the given one. json.pointer_escape escapes "~" then "/" in one reference token (RFC 6901).
+// OPA's json.patch (v1/topdown/json.go applyPatches over internal/edittree) applies each operation in order:
+// add inserts at the path, remove deletes, replace is delete then insert, move is render then delete then
+// insert, copy is render then insert, test renders and compares. Any failure is a builtin error, so the call
+// is undefined unless strict, and the messages are OPA's own. A path is a string ("" the whole document;
+// leading slashes are trimmed, segments are "/" separated with "~1" a slash and "~0" a tilde) or an array of
+// segments of any value. Over an object a segment is a key; over an array it is an index ("-" is the length, so
+// it appends on add and is out of bounds on delete); over a set it is an element itself, so inserting into a
+// set needs the value to equal the segment it is inserted at, and a path may descend into a set element and
+// rebuild the set around its replacement. Deleting the root leaves no document until a later operation inserts
+// at the root again. json.pointer_escape escapes "~" then "/" in one reference token (RFC 6901).
 
-import { isInteger, toBigInt } from '../core/number.js';
-import { builtinError, operandElementError, operandOf } from '../core/operands.js';
+import { builtinError, operandError, operandOf } from '../core/operands.js';
 import { defineBuiltin } from '../core/registry.js';
-import { arrayOf, equal, isArray, isNumber, isObject, isSet, objectOf, setOf } from '../core/value.js';
+import { textOf } from '../core/text.js';
+import { arrayOf, equal, isArray, isNumber, isObject, isSet, objectOf, setOf, typeName } from '../core/value.js';
 
 const NAME = 'json.patch';
-const OPS = new Set(['add', 'remove', 'replace', 'move', 'copy', 'test']);
+const DELETED = Symbol('deleted root');
+const GO_TYPE = { string: 'ast.String', number: 'ast.Number', boolean: 'ast.Boolean', null: 'ast.Null' };
 
 function fail(message) {
   throw builtinError(NAME, message);
@@ -26,141 +28,181 @@ function fail(message) {
 function parsePath(path) {
   if (typeof path === 'string') {
     if (path === '') return [];
-    const segments = path.split('/');
-    if (segments[0] === '') segments.shift();
-    return segments.map((s) => s.replaceAll('~1', '/').replaceAll('~0', '~'));
+    return path.replace(/^\/+/, '').split('/').map((s) => s.replaceAll('~1', '/').replaceAll('~0', '~'));
   }
   if (isArray(path)) return [...path];
-  return fail('path must be a string or an array');
+  throw operandError(NAME, 2,
+    `must be one of {set, array} containing string paths or array of path segments but got ${typeName(path)}`);
 }
 
-function indexOf(segment, length, allowEnd) {
-  let index = null;
-  if (segment === '-' && allowEnd) index = length;
-  else if (typeof segment === 'string' && /^(?:0|[1-9][0-9]*)$/.test(segment)) index = Number(segment);
-  else if (isNumber(segment) && isInteger(segment)) {
-    const big = toBigInt(segment);
-    if (big !== null && big >= 0n && big <= BigInt(length)) index = Number(big);
+// OPA's toIndex: a number segment must be an integer in text (1.0 and 1e2 are not), a string segment is "-"
+// (the length) or an integer in text with no leading zeros ("+1" and "-0" are integers, "01" is refused).
+function toIndex(length, segment) {
+  if (isNumber(segment)) {
+    if (!/^-?[0-9]+$/.test(segment.text)) fail('invalid number type for indexing');
+    return clampedInt(segment.text);
   }
-  if (index === null || index > length || (!allowEnd && index === length)) {
-    fail(`invalid array index: ${typeof segment === 'string' ? segment : 'not a string'}`);
+  if (typeof segment === 'string') {
+    if (segment === '-') return length;
+    if (!/^[+-]?[0-9]+$/.test(segment)) fail('invalid string for indexing');
+    if (segment !== '0' && segment.startsWith('0')) fail('leading zeros are not allowed in JSON paths');
+    return clampedInt(segment);
   }
-  return index;
+  return fail('invalid type for indexing');
+}
+
+// An index past any array's length, kept exact enough for the bounds checks and the messages that print it.
+function clampedInt(text) {
+  const big = BigInt(text);
+  return big > 9007199254740991n || big < -9007199254740991n ? big : Number(big);
 }
 
 function elementOf(set, segment) {
   return set.values().find((v) => equal(v, segment));
 }
 
-function get(doc, path) {
-  let current = doc;
+function expectedComposite(segment, node) {
+  return fail(`expected composite type for path ${textOf(segment)}, found value: ${textOf(node)} (type: ${GO_TYPE[typeName(node)]})`);
+}
+
+// The value at path in doc (OPA's RenderAtPath/Unfold), or the builtin error OPA's traversal raises.
+function renderAt(doc, path) {
+  let node = doc;
   for (const segment of path) {
-    if (isObject(current)) {
-      if (!current.has(segment)) fail('path does not exist');
-      current = current.get(segment);
-    } else if (isArray(current)) {
-      current = current[indexOf(segment, current.length, false)];
-    } else if (isSet(current)) {
-      const element = elementOf(current, segment);
-      if (element === undefined) fail('path does not exist');
-      current = element;
+    if (node === DELETED) fail('nil value encountered where composite value was expected');
+    if (isObject(node)) {
+      if (!node.has(segment)) fail(`path ${textOf(segment)} does not exist in object term ${textOf(node)}`);
+      node = node.get(segment);
+    } else if (isSet(node)) {
+      const element = elementOf(node, segment);
+      if (element === undefined) fail(`path ${textOf(segment)} does not exist in set term ${textOf(node)}`);
+      node = element;
+    } else if (isArray(node)) {
+      const index = toIndex(node.length, segment);
+      if (index < 0 || index >= node.length) fail(`path ${index} does not exist in array term ${textOf(node)}`);
+      node = node[index];
     } else {
-      fail('path does not exist');
+      expectedComposite(segment, node);
     }
   }
-  return current;
+  return node;
 }
 
 function withEntry(object, key, value) {
   return objectOf([...object.entries().filter(([k]) => !equal(k, key)), [key, value]]);
 }
 
-function withoutEntry(object, key) {
-  return objectOf(object.entries().filter(([k]) => !equal(k, key)));
-}
-
 function withElement(set, oldElement, newElement) {
   return setOf([...set.values().filter((v) => !equal(v, oldElement)), newElement]);
 }
 
-function updateObject(doc, segment, rest, op, value) {
-  const exists = doc.has(segment);
-  if (rest.length > 0) {
-    if (!exists) fail('path does not exist');
-    return withEntry(doc, segment, update(doc.get(segment), rest, op, value));
+// doc with the value at path[:1] replaced by update(child), traversing as renderAt does.
+function descend(doc, segment, update) {
+  if (isObject(doc)) return withEntry(doc, segment, update(doc.get(segment)));
+  if (isSet(doc)) {
+    const element = elementOf(doc, segment);
+    return withElement(doc, element, update(element));
   }
-  if (op === 'remove') {
-    if (!exists) fail('path does not exist');
-    return withoutEntry(doc, segment);
-  }
-  if (op === 'replace' && !exists) fail('path does not exist');
-  return withEntry(doc, segment, value);
+  const index = toIndex(doc.length, segment);
+  return arrayOf(doc.map((v, i) => (i === index ? update(v) : v)));
 }
 
-function updateArray(doc, segment, rest, op, value) {
-  if (rest.length === 0 && op === 'add') {
-    const index = indexOf(segment, doc.length, true);
-    return arrayOf([...doc.slice(0, index), value, ...doc.slice(index)]);
+function insertFinal(node, segment, value) {
+  if (node === DELETED) fail('deleted node encountered during insert operation');
+  if (isObject(node)) return withEntry(node, segment, value);
+  if (isSet(node)) {
+    if (!equal(segment, value)) fail(`set key ${textOf(segment)} does not equal value to be inserted ${textOf(value)}`);
+    return setOf([...node.values(), value]);
   }
-  const index = indexOf(segment, doc.length, false);
-  if (rest.length > 0) {
-    return arrayOf(doc.map((v, i) => (i === index ? update(v, rest, op, value) : v)));
+  if (isArray(node)) {
+    const index = toIndex(node.length, segment);
+    if (index < 0 || index > node.length) fail('index for array insertion out of bounds');
+    return arrayOf([...node.slice(0, index), value, ...node.slice(index)]);
   }
-  if (op === 'remove') return arrayOf(doc.filter((_, i) => i !== index));
-  return arrayOf(doc.map((v, i) => (i === index ? value : v)));
+  return fail(`expected composite type, found value: ${textOf(node)} (type: ${GO_TYPE[typeName(node)]})`);
 }
 
-function updateSet(doc, segment, rest, op, value) {
-  const element = elementOf(doc, segment);
-  if (rest.length > 0) {
-    if (element === undefined) fail('path does not exist');
-    return withElement(doc, element, update(element, rest, op, value));
-  }
-  if (op === 'add') {
-    if (!equal(segment, value)) fail('value does not match the set element it is added at');
-    return setOf([...doc.values(), value]);
-  }
-  if (element === undefined) fail('path does not exist');
-  if (op === 'remove') return setOf(doc.values().filter((v) => !equal(v, element)));
-  return withElement(doc, element, value);
+function insertAt(doc, path, value) {
+  if (value === DELETED) fail('cannot insert nil value into EditTree');
+  if (path.length === 0) return value;
+  renderAt(doc, path.slice(0, -1));
+  const go = (node, rest) => (rest.length === 1
+    ? insertFinal(node, rest[0], value)
+    : descend(node, rest[0], (child) => go(child, rest.slice(1))));
+  return go(doc, path);
 }
 
-function update(doc, path, op, value) {
+function deleteFinal(node, segment) {
+  if (node === DELETED) fail('deleted node encountered during delete operation');
+  if (isObject(node)) {
+    if (!node.has(segment)) fail(`cannot delete child key ${textOf(segment)} that does not exist`);
+    return objectOf(node.entries().filter(([k]) => !equal(k, segment)));
+  }
+  if (isSet(node)) {
+    const element = elementOf(node, segment);
+    if (element === undefined) fail(`cannot delete child key ${textOf(segment)} that does not exist`);
+    return setOf(node.values().filter((v) => !equal(v, element)));
+  }
+  if (isArray(node)) {
+    const index = toIndex(node.length, segment);
+    if (index < 0 || index > node.length - 1) fail('index for array delete out of bounds');
+    return arrayOf(node.filter((_, i) => i !== index));
+  }
+  return fail(`expected composite type, found value: ${textOf(node)} (type: ${GO_TYPE[typeName(node)]})`);
+}
+
+function deleteAt(doc, path) {
   if (path.length === 0) {
-    if (op === 'remove') fail('removing the document root is not possible');
-    return value;
+    if (doc === DELETED) fail('deleted node encountered during delete operation');
+    return DELETED;
   }
-  const [segment, ...rest] = path;
-  if (isObject(doc)) return updateObject(doc, segment, rest, op, value);
-  if (isArray(doc)) return updateArray(doc, segment, rest, op, value);
-  if (isSet(doc)) return updateSet(doc, segment, rest, op, value);
-  return fail('path does not exist');
+  renderAt(doc, path.slice(0, -1));
+  const go = (node, rest) => (rest.length === 1
+    ? deleteFinal(node, rest[0])
+    : descend(node, rest[0], (child) => go(child, rest.slice(1))));
+  return go(doc, path);
 }
 
-function isDescendant(path, from) {
-  return path.length > from.length && from.every((segment, i) => equal(segment, path[i]));
+function missing(patch, attribute) {
+  if (!patch.has(attribute)) fail(`missing required attribute '${attribute}'`);
+  return patch.get(attribute);
 }
 
 function applyPatch(doc, patch) {
-  if (!isObject(patch)) throw operandElementError(NAME, 2, arrayOf(), patch, 'object');
-  const op = patch.get('op');
-  if (typeof op !== 'string' || !OPS.has(op)) fail(`invalid op: ${typeof op === 'string' ? op : 'not a string'}`);
-  if (!patch.has('path')) fail('patch has no path');
-  const path = parsePath(patch.get('path'));
-  if (op === 'move' || op === 'copy') {
-    if (!patch.has('from')) fail(`patch op ${op} has no from`);
-    const from = parsePath(patch.get('from'));
-    if (op === 'move' && isDescendant(path, from)) fail('cannot move a value into its own child');
-    const value = get(doc, from);
-    return update(op === 'move' ? update(doc, from, 'remove') : doc, path, 'add', value);
+  if (!isObject(patch)) fail('must be an array of JSON-Patch objects, but at least one element is not an object');
+  const rawPath = missing(patch, 'path');
+  const op = missing(patch, 'op');
+  if (typeof op !== 'string') fail(`attribute 'op' must be a string but found: ${typeName(op)}`);
+  const path = parsePath(rawPath);
+  switch (op) {
+    case 'add':
+      return insertAt(doc, path, missing(patch, 'value'));
+    case 'remove':
+      return deleteAt(doc, path);
+    case 'replace': {
+      const deleted = deleteAt(doc, path);
+      return insertAt(deleted, path, missing(patch, 'value'));
+    }
+    case 'move': {
+      const from = parsePath(missing(patch, 'from'));
+      const chunk = renderAt(doc, from);
+      return insertAt(deleteAt(doc, from), path, chunk);
+    }
+    case 'copy': {
+      const from = parsePath(missing(patch, 'from'));
+      return insertAt(doc, path, renderAt(doc, from));
+    }
+    case 'test': {
+      const chunk = renderAt(doc, path);
+      const value = missing(patch, 'value');
+      if (chunk === DELETED || !equal(chunk, value)) {
+        fail(`value from EditTree != patch value.\n\nExpected: ${textOf(value)}\n\nFound: ${chunk === DELETED ? '<nil>' : textOf(chunk)}`);
+      }
+      return doc;
+    }
+    default:
+      return fail(`unrecognized op: '${op}'`);
   }
-  if (op !== 'remove' && !patch.has('value')) fail(`patch op ${op} has no value`);
-  const value = patch.get('value');
-  if (op === 'test') {
-    if (!equal(get(doc, path), value)) fail('test failed');
-    return doc;
-  }
-  return update(doc, path, op, value);
 }
 
 defineBuiltin('json.patch', {
@@ -168,6 +210,8 @@ defineBuiltin('json.patch', {
     operandOf(NAME, 2, patches, 'array');
     let current = doc;
     for (const patch of patches) current = applyPatch(current, patch);
+    // A document deleted at the root and never reinserted renders as no value in OPA; the call is undefined.
+    if (current === DELETED) fail('deleted node encountered during delete operation');
     return current;
   },
 });
